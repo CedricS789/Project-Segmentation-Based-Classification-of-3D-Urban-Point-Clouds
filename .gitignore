@@ -1,0 +1,14 @@
+data/*.7z
+data/*.txt
+*__pycache__/
+tools/
+*.pyc
+.venv/
+.idea/
+*.ply
+*.csv
+*.bin
+.py
+old Code/
+.txt
+.vscode/

@@ -1,0 +1,494 @@
+-------------------------------------------------------------------------------
+Radius Nearest Neighbor Voxelization Algorithm
+--------------------------------------------------------------------------------
+PURPOSE:
+    Transform massive unstructured point cloud into manageable super-voxels
+    using spatial partitioning with strict assignment where each point belongs to
+    exactly one voxel.
+
+INPUT:
+    P: Point cloud {p1, p2, ..., pN} where pi = (xi, yi, zi, Ii, Ri, Gi, Bi)
+    r: Voxelization radius where maximum voxel size is 2r
+
+OUTPUT:
+    V: Set of super-voxels {v1, v2, ..., vM} where M << N
+    Each voxel contains:
+        - Centroid (V_x, V_y, V_z)
+        - Dimensions (V_sx, V_sy, V_sz)
+        - Mean color (V_r, V_g, V_b) and variance
+        - Mean intensity (V_I) and variance
+        - Surface normal (V_nx, V_ny, V_nz)
+
+PSEUDOCODE:
+    1. Extract spatial coordinates from P
+       coords ← [(p.x, p.y, p.z) for p in P]
+
+    2. Build KD-Tree spatial index
+       T ← BUILD_KDTREE(coords)
+       // O(N log N) construction, enables O(log N) queries
+
+    3. Initialize tracking arrays
+       visited[1..N] ← FALSE
+       voxels ← empty list
+
+    4. Create random permutation to avoid scan-line bias
+       indices ← RANDOM_PERMUTATION([1..N])
+       // Ensures unbiased seed selection
+
+    5. FOR each index i in indices DO
+          IF visited[i] = TRUE THEN
+              CONTINUE
+          END IF
+
+          // Select seed point
+          seed_point ← coords[i]
+
+          // Find all neighbors within radius r
+          neighbors ← KD_TREE_QUERY_BALL(T, seed_point, r)
+
+          // Filter to only unvisited points (strict partitioning)
+          valid_neighbors ← [j FOR j in neighbors IF visited[j] = FALSE]
+
+          IF valid_neighbors is empty THEN
+              CONTINUE
+          END IF
+
+          // Mark points as used (remove from global set S)
+          FOR each j in valid_neighbors DO
+              visited[j] ← TRUE
+          END FOR
+
+          // Extract point data for this voxel
+          voxel_points ← P[valid_neighbors]
+          coords_subset ← coords[valid_neighbors]
+
+          // Compute bounding box
+          min_bound ← MIN(coords_subset, axis=0)
+          max_bound ← MAX(coords_subset, axis=0)
+
+          // Geometric center
+          centroid ← (min_bound + max_bound) / 2.0
+          dimensions ← max_bound - min_bound
+
+          // Compute color and intensity statistics
+          mean_color ← MEAN(voxel_points.(R,G,B), axis=0)
+          var_color ← VARIANCE(voxel_points.(R,G,B), axis=0)
+          mean_intensity ← MEAN(voxel_points.I)
+          var_intensity ← VARIANCE(voxel_points.I)
+
+          // Surface normal estimation via PCA
+          normal ← COMPUTE_SURFACE_NORMAL(coords_subset)
+
+          // Store voxel
+          voxels.APPEND({
+              centroid: centroid,
+              dimensions: dimensions,
+              color: (mean_color, var_color),
+              intensity: (mean_intensity, var_intensity),
+              normal: normal,
+              point_indices: valid_neighbors
+          })
+       END FOR
+
+    6. RETURN voxels
+
+SUBROUTINE: COMPUTE_SURFACE_NORMAL(points)
+    // Uses Principal Component Analysis (PCA)
+    // Normal = eigenvector corresponding to SMALLEST eigenvalue
+
+    IF length(points) < 3 THEN
+        RETURN [0, 0, 1]  // Default to Z-up
+    END IF
+
+    // Center the points
+    mean_pos ← MEAN(points, axis=0)
+    centered ← points - mean_pos
+
+    // Compute 3×3 covariance matrix
+    C ← (1/(m-1)) × Σ(xi - μ)(xi - μ)^T
+
+    // Eigen decomposition
+    eigenvalues, eigenvectors ← EIGEN_DECOMPOSE(C)
+
+    // Normal is eigenvector with smallest eigenvalue
+    // (direction of minimum variance = perpendicular to surface)
+    min_idx ← ARGMIN(eigenvalues)
+    normal ← eigenvectors[:, min_idx]
+
+    RETURN normal
+
+COMPLEXITY:
+    - KD-Tree construction: O(N log N)
+    - Main loop: O(N) iterations
+    - Per-iteration query: O(log N) average
+    - Overall: O(N log N)
+
+
+--------------------------------------------------------------------------------
+Link-Chain Segmentation Algorithm
+--------------------------------------------------------------------------------
+PURPOSE:
+    Group similar adjacent voxels into coherent segments representing physical
+    objects. Uses boundary-based linking
+
+INPUT:
+    V: Super-voxels from Algorithm 1
+    c_D: Inter-distance constant which handles occlusions and gaps, typically between 0.25m and 0.5m
+
+OUTPUT:
+    V_seg: Voxels with assigned segment_id
+    Connected voxels form segments representing distinct objects
+
+PSEUDOCODE:
+    1. Extract voxel properties
+       centroids ← [v.centroid for v in V]
+       dimensions ← [v.dimensions for v in V]
+       colors ← [v.color.mean for v in V]
+       color_vars ← [v.color.variance for v in V]
+       intensities ← [v.intensity.mean for v in V]
+       intensity_vars ← [v.intensity.variance for v in V]
+
+    2. Build spatial index for voxel centroids
+       T ← BUILD_KDTREE(centroids)
+
+    3. Initialize sparse adjacency matrix
+       M ← length(V)
+       A ← SPARSE_MATRIX(M × M, type=BOOLEAN)
+
+       // Determine search radius
+       max_dim ← MAX(dimensions)
+       search_radius ← √3 × max_dim + c_D + 0.1
+
+    4. Build adjacency relationships
+       FOR each voxel i in [1..M] DO
+           // Find potential neighbors
+           candidates ← KD_TREE_QUERY_BALL(T, centroids[i], search_radius)
+
+           FOR each candidate j in candidates DO
+               IF i ≠ j AND CHECK_SIMILARITY(i, j) THEN
+                   A[i, j] ← TRUE
+               END IF
+           END FOR
+       END FOR
+
+    5. Create principal links with secondary attachments
+       visited ← [FALSE] × M
+       principal_links ← empty list
+
+       FOR each voxel i in [1..M] DO
+           IF visited[i] = TRUE THEN
+               CONTINUE
+           END IF
+
+           // Voxel i becomes a principal link
+           principal_idx ← i
+
+           // Find all voxels linked to this principal
+           secondaries ← [j FOR j WHERE A[i,j] = TRUE AND visited[j] = FALSE]
+
+           // Create link structure
+           link ← {
+               principal: principal_idx,
+               secondaries: secondaries,
+               all_voxels: [principal_idx] + secondaries
+           }
+           principal_links.APPEND(link)
+
+           // Mark all voxels in this link as visited
+           FOR each v in link.all_voxels DO
+               visited[v] ← TRUE
+           END FOR
+       END FOR
+
+    6. Link principal links into chains using Union-Find
+       parent ← {i: i for i in [0..length(principal_links)-1]}
+
+       // Create reverse lookup: voxel_id → link_id
+       voxel_to_link ← {}
+       FOR link_idx, link in ENUMERATE(principal_links) DO
+           FOR voxel_idx in link.all_voxels DO
+               voxel_to_link[voxel_idx] ← link_idx
+           END FOR
+       END FOR
+
+       // Merge links whose principals are adjacent
+       FOR each link_idx i in [0..length(principal_links)-1] DO
+           principal_i ← principal_links[i].principal
+           neighbors ← [j FOR j WHERE A[principal_i, j] = TRUE]
+
+           FOR each neighbor_voxel in neighbors DO
+               link_j ← voxel_to_link[neighbor_voxel]
+               IF link_j exists AND link_j ≠ i THEN
+                   UNION(i, link_j)
+               END IF
+           END FOR
+       END FOR
+
+    7. Assign final segment IDs
+       segment_map ← [-1] × M
+
+       FOR link_idx, link in ENUMERATE(principal_links) DO
+           final_segment_id ← FIND(link_idx)
+           FOR voxel_idx in link.all_voxels DO
+               segment_map[voxel_idx] ← final_segment_id
+           END FOR
+       END FOR
+
+       // Relabel segments consecutively
+       unique_ids ← UNIQUE(segment_map)
+       id_mapping ← {old: new FOR new, old in ENUMERATE(unique_ids)}
+
+       FOR each voxel v in V DO
+           v.segment_id ← id_mapping[segment_map[v.index]]
+       END FOR
+
+    8. RETURN V
+
+SUBROUTINE: CHECK_SIMILARITY(i, j)
+    // Three similarity criteria from paper equations (2-4)
+
+    // Criterion 1: Spatial proximity
+    // |V_P - V_n| ≤ (w_D + c_D)
+    dist ← |centroids[i] - centroids[j]|
+    w_D ← (dimensions[i] + dimensions[j]) / 2.0
+    IF ANY(dist > (w_D + c_D)) THEN
+        RETURN FALSE
+    END IF
+
+    // Criterion 2: Color similarity
+    // |V_P_RGB - V_n_RGB| ≤ 3√(w_C)
+    color_diff ← |colors[i] - colors[j]|
+    color_threshold ← 3 × √(MAX(color_vars[i].max(), color_vars[j].max()))
+    IF ANY(color_diff > color_threshold) THEN
+        RETURN FALSE
+    END IF
+
+    // Criterion 3: Intensity similarity
+    // |V_P_I - V_n_I| ≤ 3√(w_I)
+    intensity_diff ← |intensities[i] - intensities[j]|
+    intensity_threshold ← 3 × √(MAX(intensity_vars[i], intensity_vars[j]))
+    IF intensity_diff > intensity_threshold THEN
+        RETURN FALSE
+    END IF
+
+    RETURN TRUE
+
+SUBROUTINE: UNION(x, y)
+    root_x ← FIND(x)
+    root_y ← FIND(y)
+    IF root_x ≠ root_y THEN
+        parent[root_y] ← root_x
+    END IF
+
+SUBROUTINE: FIND(x)
+    IF parent[x] ≠ x THEN
+        parent[x] ← FIND(parent[x])  // Path compression
+    END IF
+    RETURN parent[x]
+
+COMPLEXITY:
+    - Adjacency matrix construction: O(M × k log M) where k = avg neighbors
+    - Union-Find operations: Nearly O(M × α(M)) where α is inverse Ackermann
+    - Overall: O(M × k log M) where M = number of voxels
+
+
+--------------------------------------------------------------------------------
+Geometric Classification Algorithm
+--------------------------------------------------------------------------------
+PURPOSE:
+    Assign semantic labels to segments using rule-based geometric descriptors.
+    Exploits distinctive shape characteristics of urban objects without
+    requiring machine learning or labeled training data.
+
+INPUT:
+    S: Segmented voxels from Algorithm 2
+    T: Classification thresholds dictionary
+    Classes: Ordered list ['Building', 'Pole', 'Car', 'Tree', 'Pedestrian', 'Wall']
+
+OUTPUT:
+    S_classified: Segments with class labels
+
+PSEUDOCODE:
+    1. Initialize ground level estimation
+       all_bbox_min_z ← [MIN(s.voxels.centroid.z - s.voxels.dims.z/2)
+                         FOR s in S]
+       ground_level ← PERCENTILE(all_bbox_min_z, 10)
+       // 10th percentile captures ground surface
+
+    2. FOR each segment s in S DO
+           // Extract geometric features
+           features ← EXTRACT_SEGMENT_FEATURES(s)
+
+           // Initialize as unclassified
+           s.class_label ← "Unclassified"
+
+           // Test against classification rules in priority order
+           FOR each class_name in Classes DO
+               IF MATCHES_CLASS(features, class_name, T) THEN
+                   s.class_label ← class_name
+                   BREAK  // First match wins (priority order)
+               END IF
+           END FOR
+       END FOR
+
+    3. RETURN S
+
+SUBROUTINE: EXTRACT_SEGMENT_FEATURES(segment)
+    voxels ← segment.voxels
+    centroids ← [v.centroid for v in voxels]
+    dimensions ← [v.dimensions for v in voxels]
+    normals ← [v.normal for v in voxels]
+
+    // Compute bounding box
+    min_bound ← MIN(centroids - dimensions/2.0, axis=0)
+    max_bound ← MAX(centroids + dimensions/2.0, axis=0)
+    bbox_dims ← max_bound - min_bound
+    geom_center ← (min_bound + max_bound) / 2.0
+
+    // Compute weighted barycenter
+    // Weight by number of raw points per voxel
+    weights ← [length(v.point_indices) for v in voxels]
+    barycenter ← WEIGHTED_AVERAGE(centroids, weights=weights)
+
+    // Compute orientation statistics
+    z_dots ← |[DOT(n, [0,0,1]) for n in normals]|
+    pct_horizontal ← MEAN(z_dots > 0.8)
+    pct_vertical ← MEAN(z_dots < 0.2)
+
+    // Compute color statistics
+    mean_colors ← MEAN([v.color.mean for v in voxels], axis=0)
+
+    RETURN {
+        num_voxels: length(voxels),
+        bbox_height: bbox_dims.z,
+        bbox_width: bbox_dims.x,
+        bbox_depth: bbox_dims.y,
+        bbox_min_z: min_bound.z,
+        pct_horizontal: pct_horizontal,
+        pct_vertical: pct_vertical,
+        barycenter_height_diff: barycenter.z - geom_center.z,
+        mean_r: mean_colors.r,
+        mean_g: mean_colors.g,
+        mean_b: mean_colors.b
+    }
+
+SUBROUTINE: MATCHES_CLASS(features, class_name, thresholds)
+    th ← thresholds[class_name]
+
+    // Classification rules by class where priority order matters
+
+    IF class_name = "Building" THEN
+        // Large vertical structures
+        IF features.bbox_height ≤ th.min_height THEN RETURN FALSE
+        IF MAX(features.bbox_width, features.bbox_depth) ≤ th.min_width_depth THEN
+            RETURN FALSE
+        IF features.pct_vertical ≤ th.min_verticality THEN RETURN FALSE
+        RETURN TRUE
+
+    ELSE IF class_name = "Pole" THEN
+        // Tall and thin
+        IF features.bbox_height ≤ th.min_height THEN RETURN FALSE
+        IF MAX(features.bbox_width, features.bbox_depth) ≥ th.max_width_depth THEN
+            RETURN FALSE
+        RETURN TRUE
+
+    ELSE IF class_name = "Car" THEN
+        // Specific dimensions, near ground
+        IF features.bbox_height ≤ th.min_height THEN RETURN FALSE
+        IF features.bbox_height ≥ th.max_height THEN RETURN FALSE
+        IF features.bbox_width ≤ th.min_width THEN RETURN FALSE
+        IF features.bbox_depth ≤ th.min_depth THEN RETURN FALSE
+
+        height_above_ground ← features.bbox_min_z - ground_level
+        IF height_above_ground ≥ th.max_ground_distance THEN RETURN FALSE
+        RETURN TRUE
+
+    ELSE IF class_name = "Tree" THEN
+        // Top-heavy (foliage above trunk)
+        IF features.barycenter_height_diff ≤ th.min_barycenter_height_diff THEN
+            RETURN FALSE
+
+        // Green color dominant
+        green_ratio ← th.min_green_ratio
+        is_green ← (features.mean_g > features.mean_r × green_ratio) AND
+                   (features.mean_g > features.mean_b × green_ratio)
+        IF NOT is_green THEN RETURN FALSE
+        RETURN TRUE
+
+    ELSE IF class_name = "Pedestrian" THEN
+        // Human-sized, thin, ground-level
+        IF features.bbox_height ≤ th.min_height THEN RETURN FALSE
+        IF features.bbox_height ≥ th.max_height THEN RETURN FALSE
+        IF MAX(features.bbox_width, features.bbox_depth) ≥ th.max_width_depth THEN
+            RETURN FALSE
+
+        height_above_ground ← features.bbox_min_z - ground_level
+        IF height_above_ground ≥ th.max_ground_distance THEN RETURN FALSE
+        RETURN TRUE
+
+    ELSE IF class_name = "Wall" THEN
+        // Vertical, connected to ground
+        IF features.bbox_height ≤ th.min_height THEN RETURN FALSE
+        IF features.pct_vertical ≤ th.min_verticality THEN RETURN FALSE
+        IF MAX(features.bbox_width, features.bbox_depth) ≤ th.min_width_depth THEN
+            RETURN FALSE
+
+        height_above_ground ← features.bbox_min_z - ground_level
+        IF height_above_ground ≥ th.max_ground_distance THEN RETURN FALSE
+        RETURN TRUE
+
+    END IF
+
+    RETURN FALSE
+
+CLASSIFICATION THRESHOLDS (from code/utils.py):
+    Building: {min_height: 3.0m, min_width_depth: 3.0m, min_verticality: 0.8}
+    Pole: {min_height: 2.0m, max_width_depth: 0.5m}
+    Car: {min_height: 1.0m, max_height: 2.0m, min_width: 1.5m, min_depth: 1.5m,
+          max_ground_distance: 0.5m}
+    Tree: {min_barycenter_height_diff: 0.0, min_green_ratio: 1.1}
+    Pedestrian: {min_height: 1.5m, max_height: 2.0m, max_width_depth: 0.8m,
+                 max_ground_distance: 0.3m}
+    Wall: {min_height: 1.5m, min_verticality: 0.8, min_width_depth: 1.0m,
+           max_ground_distance: 0.3m}
+
+COMPLEXITY:
+    - Feature extraction: O(S) where S = number of segments
+    - Classification: O(S × C) where C = number of classes (typically 5-7)
+    - Overall: O(S)
+
+
+--------------------------------------------------------------------------------
+Ground Removal Algorithm (Preprocessing Step)
+--------------------------------------------------------------------------------
+PURPOSE:
+    Separate ground plane from objects before segmentation. Ground serves as
+    object separator and reference level for classification.
+
+INPUT:
+    V: Super-voxels from Radius Nearest Neighbor Voxelization Algorithm
+    threshold: Horizontality threshold with a default value of 0.8
+
+OUTPUT:
+    V_objects: Non-ground voxels
+    V_ground: Ground voxels which are automatically labeled as "Road"
+
+PSEUDOCODE:
+    FOR each voxel v in V DO
+        // Check if surface normal is predominantly vertical (parallel to Z-axis)
+        is_ground ← |v.normal.z| > threshold
+
+        IF is_ground THEN
+            v.class_label ← "Road"
+            V_ground.APPEND(v)
+        ELSE
+            V_objects.APPEND(v)
+        END IF
+    END FOR
+
+    RETURN V_objects, V_ground
+
+RATIONALE:
+    - Ground assumed flat
+    - Early separation prevents merging of ground-touching objects
+    - Ground level used as reference for "near ground" classification rules
